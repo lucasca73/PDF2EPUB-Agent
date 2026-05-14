@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# =============================================================================
+# pdf2epub — converte PDF em EPUB usando um agente local Ollama
+# =============================================================================
+# Instalação:
+#   chmod +x pdf2epub
+#   sudo mv pdf2epub /usr/local/bin/         # disponível globalmente
+#   # ou apenas para o usuário atual:
+#   mkdir -p ~/.local/bin && mv pdf2epub ~/.local/bin/
+#
+# Uso:
+#   pdf2epub livro.pdf
+#   pdf2epub livro.pdf -o ~/Livros/saida.epub
+#   pdf2epub livro.pdf --model mistral
+#   pdf2epub --help
+# =============================================================================
+
+set -euo pipefail
+
+# ── Cores para output ─────────────────────────────────────────────────────────
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
+CYAN='\033[0;36m'; BOLD='\033[1m'; RESET='\033[0m'
+
+# ── Localização do script Python ──────────────────────────────────────────────
+# Procura na mesma pasta deste wrapper, depois em locais comuns.
+SCRIPT_NAME="pdf_to_epub_agent.py"
+
+find_agent_script() {
+    local candidates=(
+        "$(dirname "$(realpath "$0")")/$SCRIPT_NAME"   # junto ao wrapper
+        "$HOME/.local/share/pdf2epub/$SCRIPT_NAME"     # instalação do usuário
+        "/usr/local/share/pdf2epub/$SCRIPT_NAME"       # instalação global
+        "$HOME/$SCRIPT_NAME"                           # home dir (fallback)
+    )
+    for path in "${candidates[@]}"; do
+        [[ -f "$path" ]] && { echo "$path"; return 0; }
+    done
+    return 1
+}
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+die()  { echo -e "${RED}ERRO:${RESET} $*" >&2; exit 1; }
+info() { echo -e "${CYAN}►${RESET} $*"; }
+ok()   { echo -e "${GREEN}✓${RESET} $*"; }
+warn() { echo -e "${YELLOW}⚠${RESET}  $*"; }
+
+usage() {
+    cat <<EOF
+
+${BOLD}pdf2epub${RESET} — Agente local Ollama: extrai metadados de PDF e converte para EPUB
+
+${BOLD}USO${RESET}
+  pdf2epub <arquivo.pdf> [OPÇÕES]
+
+${BOLD}OPÇÕES${RESET}
+  -o, --output <arquivo.epub>   Caminho do EPUB gerado
+                                (padrão: mesmo diretório e nome base do PDF)
+  -m, --model  <nome>           Modelo Ollama a usar (padrão: llama3)
+  -s, --setup                   Verifica e instala dependências Python
+  -h, --help                    Exibe esta ajuda
+
+${BOLD}EXEMPLOS${RESET}
+  pdf2epub livro.pdf
+  pdf2epub livro.pdf -o ~/Livros/saida.epub
+  pdf2epub livro.pdf --model mistral
+  pdf2epub --setup
+
+${BOLD}DEPENDÊNCIAS${RESET}
+  Python 3.9+, Ollama (rodando), Calibre (ebook-convert)
+  Python packages: ollama pypdf pdfplumber pymupdf pillow
+
+EOF
+}
+
+# ── Verificação de dependências ───────────────────────────────────────────────
+check_deps() {
+    local missing=()
+
+    # Python 3
+    if ! command -v python3 &>/dev/null; then
+        missing+=("python3")
+    else
+        py_ver=$(python3 -c "import sys; print(sys.version_info[:2] >= (3,9))" 2>/dev/null)
+        [[ "$py_ver" != "True" ]] && die "Python 3.9+ necessário."
+    fi
+
+    # Ollama
+    if ! command -v ollama &>/dev/null; then
+        missing+=("ollama  → https://ollama.com")
+    fi
+
+    # ebook-convert (Calibre)
+    if ! command -v ebook-convert &>/dev/null; then
+        missing+=("ebook-convert (Calibre) → brew install --cask calibre  |  sudo apt install calibre")
+    fi
+
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        echo -e "\n${RED}Dependências faltando:${RESET}"
+        for dep in "${missing[@]}"; do
+            echo "  • $dep"
+        done
+        echo ""
+        die "Instale as dependências acima e tente novamente."
+    fi
+}
+
+check_ollama_running() {
+    if ! ollama list &>/dev/null; then
+        die "Ollama não está rodando. Inicie com: ollama serve"
+    fi
+}
+
+check_model_available() {
+    local model="$1"
+    if ! ollama list 2>/dev/null | grep -q "^${model}"; then
+        warn "Modelo '${model}' não encontrado localmente."
+        echo -e "  Fazendo pull automaticamente...\n"
+        ollama pull "$model" || die "Falha ao baixar o modelo '$model'."
+    fi
+}
+
+setup_python_deps() {
+    info "Instalando pacotes Python necessários..."
+    python3 -m pip install --quiet --upgrade \
+        ollama pypdf pdfplumber pymupdf pillow
+    ok "Pacotes instalados."
+}
+
+# ── Parse de argumentos ───────────────────────────────────────────────────────
+PDF_FILE=""
+OUTPUT_FILE=""
+MODEL="llama3"
+FORMAT="epub"
+DO_SETUP=false
+
+[[ $# -eq 0 ]] && { usage; exit 0; }
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)    usage; exit 0 ;;
+        -s|--setup)   DO_SETUP=true; shift ;;
+        -o|--output)  OUTPUT_FILE="${2:-}"; shift 2 ;;
+        -m|--model)   MODEL="${2:-llama3}"; shift 2 ;;
+        -f|--format)  FORMAT="${2:-epub}"; shift 2 ;;
+        -*)           die "Opção desconhecida: $1\nUse --help para ver as opções." ;;
+        *)
+            [[ -n "$PDF_FILE" ]] && die "Apenas um arquivo ou pasta por vez."
+            PDF_FILE="$1"; shift ;;
+    esac
+done
+
+# ── Modo setup ────────────────────────────────────────────────────────────────
+if $DO_SETUP; then
+    check_deps
+    setup_python_deps
+    ok "Setup concluído. Rode: pdf2epub <arquivo.pdf>"
+    exit 0
+fi
+
+# ── Validações ────────────────────────────────────────────────────────────────
+[[ -z "$PDF_FILE" ]] && { usage; die "Informe o arquivo PDF ou uma pasta."; }
+[[ ! -e "$PDF_FILE" ]] && die "Não encontrado: $PDF_FILE"
+
+if [[ -d "$PDF_FILE" ]]; then
+    : # pasta — validação feita pelo Python
+elif [[ "${PDF_FILE##*.}" != "pdf" && "${PDF_FILE##*.}" != "PDF" ]]; then
+    die "O arquivo deve ter extensão .pdf"
+fi
+
+check_deps
+check_ollama_running
+check_model_available "$MODEL"
+
+# Localiza o script Python
+AGENT_SCRIPT=$(find_agent_script) \
+    || die "Script '${SCRIPT_NAME}' não encontrado.\nColoque-o na mesma pasta que este wrapper ou em ~/.local/share/pdf2epub/"
+
+# ── Monta argumentos para o Python ───────────────────────────────────────────
+PY_ARGS=("$PDF_FILE" "--model" "$MODEL" "--format" "$FORMAT")
+[[ -n "$OUTPUT_FILE" ]] && PY_ARGS+=("-o" "$OUTPUT_FILE")
+
+# ── Execução ──────────────────────────────────────────────────────────────────
+echo ""
+echo -e "${BOLD}╔══════════════════════════════════════╗${RESET}"
+echo -e "${BOLD}║       pdf2epub — Agente Ollama       ║${RESET}"
+echo -e "${BOLD}╚══════════════════════════════════════╝${RESET}"
+echo ""
+
+python3 "$AGENT_SCRIPT" "${PY_ARGS[@]}"
